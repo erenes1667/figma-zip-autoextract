@@ -40,6 +40,30 @@ python -m pip install -r requirements.txt
 - **Start at login**: adds/removes a hidden launcher in your Startup folder
 - **Quit**
 
+## Auto-update
+
+The packaged `.exe` checks this repo's GitHub Releases on startup. If a newer
+release exists, it downloads the new exe, swaps itself, and restarts, no action
+needed by the user. There is also a **Check for updates now** item in the tray
+menu. Updating is disabled when running from source (`main.py`); it only applies
+to the built exe.
+
+## Releasing a new version
+
+CI (`.github/workflows/release.yml`) builds the exe and publishes a Release
+whenever you push a version tag. The version is stamped from the tag, so you do
+not edit `APP_VERSION` by hand:
+
+```
+git commit -am "your change"
+git push
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+GitHub Actions builds `FigmaZipAutoExtract.exe`, attaches it to release `v1.0.1`,
+and every installed copy updates to it on next launch.
+
 ## Files
 
 - `main.py`: the app

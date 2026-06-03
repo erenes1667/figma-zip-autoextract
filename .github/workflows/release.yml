@@ -1,0 +1,43 @@
+name: Build and Release
+
+# Push a version tag (e.g. `git tag v1.0.1 && git push origin v1.0.1`)
+# and this builds the .exe and publishes it as a GitHub Release.
+# Installed apps auto-update from that release.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Stamp version from tag
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          (Get-Content main.py) -replace 'APP_VERSION = ".*"', "APP_VERSION = `"$v`"" | Set-Content main.py
+          Write-Host "Built version $v"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build exe
+        run: pyinstaller --noconsole --onefile --name FigmaZipAutoExtract main.py
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/FigmaZipAutoExtract.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true

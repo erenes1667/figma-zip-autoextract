@@ -13,12 +13,19 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import zipfile
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
+
+APP_VERSION = "1.0.0"
+GITHUB_REPO = "erenes1667/figma-zip-autoextract"
 
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -282,6 +289,91 @@ class ZipEventHandler(FileSystemEventHandler):
 
 
 # --------------------------------------------------------------------------- #
+# Auto-update from GitHub releases
+# --------------------------------------------------------------------------- #
+def _version_tuple(v: str) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", v))[:4]
+
+
+def _gh_get(url: str, timeout: int = 15):
+    req = urllib.request.Request(
+        url, headers={"Accept": "application/vnd.github+json", "User-Agent": "FigmaZipAutoExtract"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def find_update():
+    """Return (version, exe_url) if the latest GitHub release is newer, else None."""
+    data = _gh_get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
+    tag = str(data.get("tag_name", "")).lstrip("vV")
+    if not tag or _version_tuple(tag) <= _version_tuple(APP_VERSION):
+        return None
+    for asset in data.get("assets", []):
+        if asset.get("name", "").lower().endswith(".exe"):
+            return tag, asset["browser_download_url"]
+    return None
+
+
+def _download(url: str, dest: Path):
+    req = urllib.request.Request(url, headers={"User-Agent": "FigmaZipAutoExtract"})
+    with urllib.request.urlopen(req, timeout=180) as r, open(dest, "wb") as f:
+        shutil.copyfileobj(r, f)
+
+
+def _apply_update_and_restart(new_exe: Path):
+    """Hand off to a tiny batch that waits for us to exit, swaps the exe, relaunches."""
+    pid = os.getpid()
+    bat = DATA_DIR / "update.bat"
+    bat.write_text(
+        "@echo off\r\n"
+        ":wait\r\n"
+        f'tasklist /fi "PID eq {pid}" 2>nul | find "{pid}" >nul && ( ping -n 2 127.0.0.1 >nul & goto wait )\r\n'
+        f'move /y "{new_exe}" "{EXE_PATH}" >nul\r\n'
+        f'start "" "{EXE_PATH}"\r\n'
+        'del "%~f0"\r\n',
+        encoding="utf-8",
+    )
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NO_WINDOW = 0x08000000
+    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=DETACHED_PROCESS | CREATE_NO_WINDOW, close_fds=True)
+
+
+def perform_update_check(notify_cb=None, manual: bool = False, on_updating=None):
+    """Check GitHub for a newer release; if found, download and restart into it.
+    Only runs in the packaged (frozen) build."""
+    if not FROZEN:
+        if manual and notify_cb:
+            notify_cb("Updates", "Update check only runs in the packaged .exe")
+        return
+    try:
+        upd = find_update()
+    except Exception as e:
+        log(f"update check failed: {e}")
+        if manual and notify_cb:
+            notify_cb("Update check failed", "Could not reach GitHub")
+        return
+    if not upd:
+        if manual and notify_cb:
+            notify_cb("Up to date", f"v{APP_VERSION} is the latest")
+        return
+    version, url = upd
+    if notify_cb:
+        notify_cb("Updating", f"Downloading v{version}...")
+    try:
+        new_exe = EXE_PATH.with_name(EXE_PATH.stem + "-new.exe")
+        _download(url, new_exe)
+        log(f"downloaded update v{version}; restarting")
+        if on_updating:
+            on_updating()
+        _apply_update_and_restart(new_exe)
+    except Exception as e:
+        log(f"update download failed: {e}")
+        if manual and notify_cb:
+            notify_cb("Update failed", str(e))
+
+
+# --------------------------------------------------------------------------- #
 # Tray application
 # --------------------------------------------------------------------------- #
 class App:
@@ -289,7 +381,7 @@ class App:
         self.cfg = load_config()
         self.processor = Processor(self)
         self.observer: Observer | None = None
-        self.icon = pystray.Icon("figma_zip", self._make_image(), "Figma Zip Auto-Extract")
+        self.icon = pystray.Icon("figma_zip", self._make_image(), f"Figma Zip Auto-Extract v{APP_VERSION}")
 
     # ---- watcher ----
     def start_watcher(self):
@@ -378,6 +470,16 @@ class App:
             STARTUP_VBS.write_text(vbs, encoding="utf-8")
         self.icon.update_menu()
 
+    def _check_update(self, icon, item):
+        threading.Thread(
+            target=perform_update_check, args=(self.notify, True, self._quit_for_update), daemon=True
+        ).start()
+
+    def _quit_for_update(self):
+        if self.observer:
+            self.observer.stop()
+        self.icon.stop()
+
     def _quit(self, icon, item):
         if self.observer:
             self.observer.stop()
@@ -386,6 +488,8 @@ class App:
     def build_menu(self):
         M = pystray.MenuItem
         return pystray.Menu(
+            M(f"Figma Zip Auto-Extract v{APP_VERSION}", lambda i: None, enabled=False),
+            pystray.Menu.SEPARATOR,
             M(lambda i: f"Auto-extract: {'ON' if self.cfg.get('enabled', True) else 'OFF'}",
               self._toggle("enabled"), checked=self._checked("enabled")),
             pystray.Menu.SEPARATOR,
@@ -398,12 +502,17 @@ class App:
             M("Open activity log", self._open_log),
             pystray.Menu.SEPARATOR,
             M("Start at login", self._toggle_startup, checked=lambda i: self._startup_enabled()),
+            M("Check for updates now", self._check_update),
             M("Quit", self._quit),
         )
 
     def run(self):
         self.start_watcher()
         self.icon.menu = self.build_menu()
+        # check for a newer release in the background (packaged build only)
+        threading.Thread(
+            target=perform_update_check, args=(self.notify, False, self._quit_for_update), daemon=True
+        ).start()
         self.icon.run()
 
 
