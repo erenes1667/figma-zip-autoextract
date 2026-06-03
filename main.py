@@ -17,7 +17,8 @@ import sys
 import threading
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import urlparse
 
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -90,9 +91,17 @@ def read_zone_identifier(path: Path) -> str:
 
 
 def is_from_figma(path: Path) -> bool:
-    """True if HostUrl or ReferrerUrl in the download tag mentions figma."""
-    zone = read_zone_identifier(path).lower()
-    return "figma" in zone
+    """True only if the download's HostUrl/ReferrerUrl host is figma.com or a
+    subdomain. Parses the actual URL host so 'notfigma-evil.com' does NOT match."""
+    zone = read_zone_identifier(path)
+    for line in zone.splitlines():
+        low = line.lower()
+        if low.startswith(("hosturl=", "referrerurl=")):
+            url = line.split("=", 1)[1].strip()
+            host = (urlparse(url).hostname or "").lower()
+            if host == "figma.com" or host.endswith(".figma.com"):
+                return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -132,9 +141,48 @@ def unique_dir(base: Path) -> Path:
         i += 1
 
 
+MAX_TOTAL_BYTES = 2 * 1024 ** 3   # refuse archives that expand beyond 2 GB
+MAX_RATIO = 100                   # refuse implausible compression ratios (zip bombs)
+
+
+def _validated_members(z: zipfile.ZipFile, target: Path) -> list[zipfile.ZipInfo]:
+    """Reject any entry that would escape `target`: absolute paths, drive letters,
+    backslash/.. traversal, alternate-data-stream colons, and symlinks. Raises
+    ValueError on the first unsafe entry, before anything is written to disk."""
+    target = target.resolve()
+    members: list[zipfile.ZipInfo] = []
+    for info in z.infolist():
+        name = info.filename
+        if not name or name.startswith("__MACOSX"):
+            continue
+        if ":" in name:
+            raise ValueError(f"alternate-data-stream entry: {name!r}")
+        pw = PureWindowsPath(name)            # splits on / AND \ -> catches backslash traversal
+        if pw.is_absolute() or pw.drive or pw.anchor:
+            raise ValueError(f"absolute/drive entry: {name!r}")
+        if ".." in pw.parts:
+            raise ValueError(f"path-traversal entry: {name!r}")
+        if (info.external_attr >> 16) & 0o170000 == 0o120000:
+            raise ValueError(f"symlink entry: {name!r}")
+        dest = (target / Path(*pw.parts)).resolve()
+        try:
+            dest.relative_to(target)
+        except ValueError:
+            raise ValueError(f"escapes target dir: {name!r}")
+        members.append(info)
+    return members
+
+
 def extract_zip(path: Path, cfg: dict) -> Path | None:
     try:
         with zipfile.ZipFile(path) as z:
+            # decompression-bomb guard (declared sizes can lie, but cheap first line)
+            total = sum(i.file_size for i in z.infolist())
+            comp = sum(i.compress_size for i in z.infolist()) or 1
+            if total > MAX_TOTAL_BYTES or total / comp > MAX_RATIO:
+                log(f"refused suspicious zip {path.name}: total={total} ratio={total / comp:.0f}")
+                return None
+
             names = [n for n in z.namelist() if n and not n.startswith("__MACOSX")]
             tops = {n.split("/")[0] for n in names}
             single_top = len(tops) == 1 and any(n.endswith("/") or "/" in n for n in names)
@@ -142,15 +190,17 @@ def extract_zip(path: Path, cfg: dict) -> Path | None:
             if single_top:
                 # zip already wraps everything in one folder -> extract in place
                 target = path.parent
-                expected = path.parent / next(iter(tops))
-                final = expected
+                final = path.parent / next(iter(tops))
             else:
                 # loose files -> wrap in a folder named after the zip
                 final = unique_dir(path.parent / path.stem)
                 target = final
                 final.mkdir(parents=True, exist_ok=True)
 
-            z.extractall(target)
+            # validate EVERY member before writing any of them
+            members = _validated_members(z, target)
+            for info in members:
+                z.extract(info, target)
         log(f"extracted {path.name} -> {final}")
         return final
     except Exception as e:
