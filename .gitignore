@@ -1,0 +1,10 @@
+# build artifacts
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+
+# runtime state (also lives in %LOCALAPPDATA%, never commit)
+activity.log
+config.json
